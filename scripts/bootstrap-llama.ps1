@@ -1,27 +1,22 @@
-$ErrorActionPreference = "Stop"
-
-$AndroidRoot = Split-Path -Parent $PSScriptRoot
-$LlamaPath = Join-Path $AndroidRoot "third_party\llama.cpp"
-$LlamaTag = "v0.2.0"
-
-if (Test-Path (Join-Path $LlamaPath ".git")) {
-    Write-Host "llama.cpp already exists at $LlamaPath"
-    exit 0
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$checkout = Join-Path $root 'third_party/llama.cpp'
+$commit = 'bb4caa7540188872173c44d161602d9271386413'
+$patch = Join-Path $PSScriptRoot 'hymt-stq.patch'
+if (Test-Path "$checkout/ggml/src/ggml-cpu/hymt-stq.h") {
+    Write-Output 'Using bundled Hy-MT2 STQ engine'
+    return
 }
-
-if (Test-Path $LlamaPath) {
-    $ExistingItems = Get-ChildItem -LiteralPath $LlamaPath -Force
-    if ($ExistingItems.Count -gt 0) {
-        throw "Target exists and is not an empty llama.cpp checkout: $LlamaPath"
-    }
+if (!(Test-Path $checkout)) {
+    git init -q $checkout
+    if ($LASTEXITCODE) {throw 'Cannot initialize llama.cpp'}
+    git -C $checkout fetch --depth 1 https://github.com/ggml-org/llama.cpp.git $commit
+    if ($LASTEXITCODE) {throw 'Cannot fetch pinned llama.cpp'}
+    git -C $checkout checkout --detach FETCH_HEAD
+    if ($LASTEXITCODE) {throw 'Cannot check out pinned llama.cpp'}
 }
-else {
-    New-Item -ItemType Directory -Path $LlamaPath -Force | Out-Null
-}
-
-git clone --depth 1 --branch $LlamaTag https://github.com/ggml-org/llama.cpp.git $LlamaPath
-if ($LASTEXITCODE -ne 0) {
-    throw "Could not clone llama.cpp tag $LlamaTag."
-}
-
-Write-Host "Prepared llama.cpp $LlamaTag. This is a build-time dependency; the Android app has no network permission."
+if ((git -C $checkout rev-parse HEAD) -ne $commit) {throw 'Unexpected engine revision. Keep the existing tree intact and use the bundled sources.'}
+git -C $checkout apply --check $patch
+if ($LASTEXITCODE) {throw 'Engine patch conflict'}
+git -C $checkout apply $patch
+if ($LASTEXITCODE) {throw 'Cannot apply STQ support'}

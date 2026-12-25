@@ -42,27 +42,55 @@ internal class BundledSpeechModelManager(context: Context) {
         }
     }
 
-    suspend fun install(onProgress: (Float) -> Unit): File = withContext(Dispatchers.IO) {
-        if (isInstalled()) {
-            verifyInstalledModel()
-            onProgress(1f)
-            return@withContext modelFile
-        }
+    fun remove() {
+        contentVerified = false
+        check(!modelDirectory.exists() || modelDirectory.deleteRecursively()) { "无法移除语音模型" }
+    }
 
+    suspend fun importPack(uri: android.net.Uri, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+        val pack = File(appContext.cacheDir, "sensevoice-import.part")
+        try {
+            check(StatFs(appContext.cacheDir.absolutePath).availableBytes >= INSTALL_BYTES_REQUIRED) {
+                "安装语音资源需要约 812 MiB 空间。"
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            val stream = appContext.contentResolver.openInputStream(uri) ?: error("无法读取语音包。")
+            DigestInputStream(stream, digest).use { input ->
+                pack.outputStream().use { out ->
+                    val buffer = ByteArray(1024*1024)
+                    var size = 0L
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        size += n
+                        check(size <= ARCHIVE_BYTES) { "语音包大小不匹配。" }
+                        out.write(buffer,0,n)
+                        onProgress(0.2f * size / ARCHIVE_BYTES)
+                    }
+                }
+            }
+            check(pack.length() == ARCHIVE_BYTES && digest.digest().toHex() == ARCHIVE_SHA256) {
+                "语音包校验失败，请选择原始 sensevoice-int8.tar.bz2。"
+            }
+            unpack(pack) { onProgress(0.2f + 0.8f * it) }
+        } finally { pack.delete() }
+    }
+
+    private fun unpack(pack: File, onProgress: (Float) -> Unit): File {
+        val stagingDirectory = File(appContext.filesDir, "models/.sensevoice-installing")
+        if (stagingDirectory.exists()) stagingDirectory.deleteRecursively()
         val available = StatFs(appContext.filesDir.absolutePath).availableBytes
-        check(available >= INSTALL_BYTES_REQUIRED) {
+        check(available >= INSTALL_BYTES_REQUIRED - ARCHIVE_BYTES) {
             "可用空间不足，安装离线语音识别至少需要约 800 MiB。"
         }
 
-        val stagingDirectory = File(appContext.filesDir, "models/.sensevoice-installing")
-        if (stagingDirectory.exists()) stagingDirectory.deleteRecursively()
         check(stagingDirectory.mkdirs()) { "无法创建语音模型暂存目录。" }
         val stagedModel = File(stagingDirectory, "model.int8.onnx")
         val stagedTokens = File(stagingDirectory, "tokens.txt")
         try {
-            extractArchive(stagedModel, stagedTokens, onProgress)
+            extractArchive(pack, stagedModel, stagedTokens, onProgress)
             check(stagedModel.length() >= MIN_MODEL_BYTES && stagedTokens.length() >= MIN_TOKENS_BYTES) {
-                "内置语音模型文件不完整。"
+                "语音模型文件不完整。"
             }
             val modelHash = sha256(stagedModel)
             val tokensHash = sha256(stagedTokens)
@@ -72,7 +100,7 @@ internal class BundledSpeechModelManager(context: Context) {
             writeMarkerAtomically(modelHash, tokensHash)
             contentVerified = true
             onProgress(1f)
-            modelFile
+            return modelFile
         } finally {
             stagingDirectory.deleteRecursively()
         }
@@ -89,6 +117,7 @@ internal class BundledSpeechModelManager(context: Context) {
     }
 
     private fun extractArchive(
+        pack: File,
         stagedModel: File,
         stagedTokens: File,
         onProgress: (Float) -> Unit,
@@ -98,7 +127,7 @@ internal class BundledSpeechModelManager(context: Context) {
         var foundTokens = false
         val progressStep = longArrayOf(0L)
         val buffer = ByteArray(1024 * 1024)
-        appContext.assets.open(ARCHIVE_ASSET).use { asset ->
+        pack.inputStream().use { asset ->
             val checked = DigestInputStream(asset, digest)
             val progress = ProgressInputStream(checked) { bytes ->
                 if (bytes - progressStep[0] >= PROGRESS_STEP_BYTES) {
@@ -109,7 +138,7 @@ internal class BundledSpeechModelManager(context: Context) {
             TarArchiveInputStream(BZip2CompressorInputStream(BufferedInputStream(progress))).use { tar ->
                 while (true) {
                     if (Thread.currentThread().isInterrupted) throw InterruptedIOException("语音模型安装已取消。")
-                    val entry = tar.nextTarEntry ?: break
+                    val entry = tar.nextEntry ?: break
                     if (!entry.isFile) continue
                     val target = when {
                         entry.name.replace('\\', '/').endsWith("/model.int8.onnx") -> stagedModel.also { foundModel = true }
@@ -127,7 +156,7 @@ internal class BundledSpeechModelManager(context: Context) {
                 }
             }
         }
-        check(ARCHIVE_SHA256.equals(digest.digest().toHex(), ignoreCase = true)) { "内置语音模型压缩包校验失败。" }
+        check(ARCHIVE_SHA256.equals(digest.digest().toHex(), ignoreCase = true)) { "语音模型压缩包校验失败。" }
         check(foundModel && foundTokens) { "语音模型压缩包缺少必要文件。" }
         onProgress(0.99f)
     }
@@ -179,7 +208,6 @@ internal class BundledSpeechModelManager(context: Context) {
     }
 
     private companion object {
-        const val ARCHIVE_ASSET = "models/sensevoice/sensevoice-int8.tar.bz2"
         const val ARCHIVE_SHA256 = "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e"
         const val ARCHIVE_BYTES = 163_002_883L
         const val MIN_MODEL_BYTES = 200L * 1024 * 1024

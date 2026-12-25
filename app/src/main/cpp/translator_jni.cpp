@@ -1,4 +1,6 @@
 #include <jni.h>
+#include <cstdio>
+#include <unistd.h>
 #include <llama.h>
 
 #include <algorithm>
@@ -6,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -16,12 +19,10 @@ namespace {
 
 constexpr int32_t kContextTokens = 4096;
 constexpr int32_t kMaxPromptTokens = 3072;
-constexpr int32_t kMaxOutputTokens = 1024;
-constexpr uint32_t kPromptBatchGrowth = 256;
+
+
 constexpr uint32_t kContextGrowth = 256;
-#ifndef NDEBUG
 constexpr char kLogTag[] = "HyMT2Perf";
-#endif
 
 struct ModelHandle {
     llama_model * model = nullptr;
@@ -29,7 +30,23 @@ struct ModelHandle {
     uint32_t context_batch_capacity = 0;
     uint32_t context_tokens_capacity = 0;
     int32_t threads = 4;
+    int profile = 0;
+    int allocated_profile = -1;
+    std::vector<llama_token> previous;
+    int output_limit() const { return 512 * (1 + profile); }
+    uint32_t batch_limit() const { return 64u << profile; }
     std::atomic<bool> cancel_requested{false};
+
+    void unload() {
+        if (context) llama_free(context);
+        if (model) llama_model_free(model);
+        context = nullptr;
+        model = nullptr;
+        context_batch_capacity = 0;
+        context_tokens_capacity = 0;
+    }
+
+    ~ModelHandle() { unload(); }
 };
 
 std::once_flag g_backend_init;
@@ -139,25 +156,32 @@ bool tokenize(const llama_vocab * vocab, const std::string & prompt, std::vector
     return true;
 }
 
+// A token may end in the middle of a UTF-8 character.
+size_t complete_prefix(const std::string & text) {
+    if (text.empty()) return 0;
+    size_t i = text.size() - 1;
+    while (i > 0 && (text[i] & 0xc0) == 0x80) --i;
+    unsigned char b = text[i];
+    size_t len = b < 0xc0 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+    return i + len <= text.size() ? text.size() : i;
+}
+
 bool ensure_context(ModelHandle * handle, uint32_t prompt_tokens) {
     const uint32_t context_required = std::min(
-        prompt_tokens + static_cast<uint32_t>(kMaxOutputTokens),
+        prompt_tokens + static_cast<uint32_t>(handle->output_limit()),
         static_cast<uint32_t>(kContextTokens)
     );
     if (handle->context != nullptr &&
-        prompt_tokens <= handle->context_batch_capacity &&
+        handle->profile == handle->allocated_profile &&
         context_required <= handle->context_tokens_capacity) {
+        llama_set_n_threads(handle->context, handle->threads, handle->threads);
         return true;
     }
 
-    uint32_t batch_capacity = ((prompt_tokens + kPromptBatchGrowth - 1) / kPromptBatchGrowth) * kPromptBatchGrowth;
-    if (handle->context_batch_capacity > 0) {
-        batch_capacity = std::max(batch_capacity, std::min(handle->context_batch_capacity * 2, static_cast<uint32_t>(kMaxPromptTokens)));
-    }
-    batch_capacity = std::min(batch_capacity, static_cast<uint32_t>(kMaxPromptTokens));
-    uint32_t context_capacity = ((context_required + kContextGrowth - 1) / kContextGrowth) * kContextGrowth;
-    context_capacity = std::max(context_capacity, handle->context_tokens_capacity);
-
+    const uint32_t batch_capacity = handle->batch_limit();
+    const uint32_t context_capacity = ((context_required + kContextGrowth - 1) / kContextGrowth) * kContextGrowth;
+    handle->previous.clear();
+    handle->allocated_profile = handle->profile;
     if (handle->context != nullptr) {
         llama_free(handle->context);
         handle->context = nullptr;
@@ -168,12 +192,14 @@ bool ensure_context(ModelHandle * handle, uint32_t prompt_tokens) {
     llama_context_params params = llama_context_default_params();
     params.n_ctx = context_capacity;
     params.n_batch = batch_capacity;
-    params.n_ubatch = std::min<uint32_t>(512, batch_capacity);
+    params.n_ubatch = batch_capacity / 2;
     params.n_threads = handle->threads;
     params.n_threads_batch = handle->threads;
+    params.offload_kqv = false;
+    params.op_offload = false;
     params.abort_callback = should_abort;
     params.abort_callback_data = handle;
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(HY_BENCHMARK)
     params.no_perf = false;
 #endif
     handle->context = llama_init_from_model(handle->model, params);
@@ -191,28 +217,44 @@ Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeLoadMo
     JNIEnv * env,
     jobject,
     jstring model_path,
-    jint threads
+    jint threads, jboolean lean, jint asset_fd, jlong start
 ) {
     g_last_error.clear();
     const std::string path = from_jstring(env, model_path);
-    if (path.empty()) {
+    if (path.empty() && asset_fd < 0) {
         g_last_error = "模型路径为空。";
         return 0;
     }
 
+    std::lock_guard<std::mutex> lock(g_inference_mutex);
     std::call_once(g_backend_init, [] { llama_backend_init(); });
+    auto handle = std::make_unique<ModelHandle>();
+    handle->threads = std::clamp(static_cast<int32_t>(threads), 1, 4);
     llama_model_params params = llama_model_default_params();
     params.n_gpu_layers = 0;
-    llama_model * model = llama_model_load_from_file(path.c_str(), params);
-    if (model == nullptr) {
+    params.load_mode = LLAMA_LOAD_MODE_MMAP;
+    (void)lean;
+    params.use_extra_bufts = false;
+    if (asset_fd >= 0) {
+        // GGUF parses absolute offsets. The release packaging script aligns
+        // uncompressed assets so the embedded tensor padding stays valid.
+        if (start < 0 || start % 64 != 0) return 0;
+        int fd = dup(asset_fd);
+        if (fd < 0) return 0;
+        FILE * raw = fdopen(fd, "rb");
+        if (!raw) { close(fd); return 0; }
+        std::unique_ptr<FILE, decltype(&fclose)> file(raw, fclose);
+        if (fseeko(raw, start, SEEK_SET) != 0) return 0;
+        handle->model = llama_model_load_from_file_ptr(raw, params);
+    } else {
+        handle->model = llama_model_load_from_file(path.c_str(), params);
+    }
+    if (!handle->model) {
         g_last_error = "llama.cpp 无法载入模型文件。";
         return 0;
     }
-
-    auto * handle = new ModelHandle();
-    handle->model = model;
-    handle->threads = std::max(2, std::min(static_cast<int32_t>(threads), 6));
-    return reinterpret_cast<jlong>(handle);
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "translation_backend=CPU threads=%d", handle->threads);
+    return reinterpret_cast<jlong>(handle.release());
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -235,62 +277,45 @@ Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeCancel
     if (handle != nullptr) handle->cancel_requested.store(true, std::memory_order_relaxed);
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeTranslate(
-    JNIEnv * env,
-    jobject,
-    jlong raw_handle,
-    jstring text_value,
-    jstring target_value
-) {
-    g_last_error.clear();
-    auto * handle = reinterpret_cast<ModelHandle *>(raw_handle);
-    if (handle == nullptr) {
-        throw_illegal_state(env, "本地模型尚未载入。 ");
-        return nullptr;
-    }
+namespace {
+enum class TranslationResult { success, truncated, input_error, backend_error, cancelled };
 
-    const std::string source = from_jstring(env, text_value);
-    const std::string target = from_jstring(env, target_value);
-    if (source.empty() || target.empty()) {
-        throw_illegal_state(env, "翻译内容或目标语言为空。 ");
-        return nullptr;
-    }
-
-    const std::string user_text = "将以下文本翻译为 " + target +
-        "，注意只需要输出翻译后的结果，不要额外解释：\n" + source;
-    // Hy-MT2-1.8B's chat template uses its own user and assistant marker tokens.
-    // llama_tokenize(add_special=true) adds the model's BOS token.
-    const std::string prompt = "<｜hy_User｜>" + user_text + "<｜hy_Assistant｜>";
-
-    std::lock_guard<std::mutex> lock(g_inference_mutex);
-    if (handle->model == nullptr) {
-        throw_illegal_state(env, "本地模型已释放。 ");
-        return nullptr;
-    }
+TranslationResult translate_prompt(JNIEnv * env, jobject listener, ModelHandle * handle, const std::string & prompt, std::string & result) {
     const llama_vocab * vocab = llama_model_get_vocab(handle->model);
     std::vector<llama_token> prompt_tokens;
-    if (!tokenize(vocab, prompt, prompt_tokens)) {
-        throw_illegal_state(env, g_last_error);
-        return nullptr;
+    if (!tokenize(vocab, prompt, prompt_tokens) || prompt_tokens.size() + handle->output_limit() > (1024u << handle->profile)) {
+        return TranslationResult::truncated;
     }
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(HY_BENCHMARK)
     const auto context_started = std::chrono::steady_clock::now();
     const bool context_reused = handle->context != nullptr && prompt_tokens.size() <= handle->context_batch_capacity;
 #endif
     if (!ensure_context(handle, static_cast<uint32_t>(prompt_tokens.size()))) {
-        throw_illegal_state(env, "无法为本次翻译分配推理上下文；请关闭其他应用后重试。 ");
-        return nullptr;
+        g_last_error = "无法为本次翻译分配推理上下文，请关闭其他应用后重试。";
+        return TranslationResult::backend_error;
     }
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(HY_BENCHMARK)
     const auto context_setup_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - context_started
     ).count();
 #endif
-    llama_memory_clear(llama_get_memory(handle->context), false);
+    // Keep only an exactly matching causal prefix. Decode at least one token for logits.
+    auto mem = llama_get_memory(handle->context);
+    size_t shared = 0;
+    while (shared + 1 < prompt_tokens.size() && shared < handle->previous.size() &&
+           prompt_tokens[shared] == handle->previous[shared]) ++shared;
+    if (!shared || !llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(shared), -1)) {
+        llama_memory_clear(mem, false);
+        shared = 0;
+    }
+    handle->previous.clear();
     llama_perf_context_reset(handle->context);
 
+    jclass type = env->GetObjectClass(listener);
+    jmethodID emit = env->GetMethodID(type, "onText", "(Ljava/lang/String;)V");
+    if (!emit) return TranslationResult::backend_error;
+    auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     llama_sampler_chain_params sampler_params = llama_sampler_chain_default_params();
     llama_sampler * sampler = llama_sampler_chain_init(sampler_params);
     const int32_t vocab_size = llama_vocab_n_tokens(vocab);
@@ -300,29 +325,36 @@ Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeTransl
     llama_sampler_chain_add(sampler, llama_sampler_init_penalties(vocab_size, 64, 1.05f, 0.0f, 0.0f));
     llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
-    llama_batch batch = llama_batch_get_one(prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()));
-    std::string result;
-    bool failed = false;
-    bool cancelled = false;
+    llama_batch batch{};
+    size_t cursor = shared;
+    TranslationResult status = TranslationResult::truncated;
     llama_token sampled_token = LLAMA_TOKEN_NULL;
     std::array<char, 256> piece{};
     std::vector<char> expanded_piece;
-    for (int32_t generated = 0; generated < kMaxOutputTokens; ++generated) {
+    for (int32_t generated = 0; generated < handle->output_limit(); ++generated) {
         if (handle->cancel_requested.load(std::memory_order_relaxed)) {
             g_last_error = "本次翻译已取消。";
-            failed = true;
-            cancelled = true;
+            status = TranslationResult::cancelled;
             break;
         }
+        if (cursor < prompt_tokens.size()) {
+            const size_t count = std::min<size_t>(handle->context_batch_capacity, prompt_tokens.size()-cursor);
+            batch = llama_batch_get_one(prompt_tokens.data()+cursor, static_cast<int32_t>(count));
+            cursor += count;
+        }
         if (llama_decode(handle->context, batch) != 0) {
-            cancelled = handle->cancel_requested.load(std::memory_order_relaxed);
+            const bool cancelled = handle->cancel_requested.load(std::memory_order_relaxed);
             g_last_error = cancelled ? "本次翻译已取消。" : "模型推理失败；请缩短文本或重启应用后重试。";
-            failed = true;
+            status = cancelled ? TranslationResult::cancelled : TranslationResult::backend_error;
             break;
         }
 
+        if (cursor < prompt_tokens.size()) { --generated; continue; }
         sampled_token = llama_sampler_sample(sampler, handle->context, -1);
-        if (llama_vocab_is_eog(vocab, sampled_token)) break;
+        if (llama_vocab_is_eog(vocab, sampled_token)) {
+            status = TranslationResult::success;
+            break;
+        }
 
         int32_t piece_size = llama_token_to_piece(vocab, sampled_token, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
         if (piece_size < 0) {
@@ -332,10 +364,20 @@ Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeTransl
         } else if (piece_size > 0) {
             result.append(piece.data(), static_cast<size_t>(piece_size));
         }
+        auto now = std::chrono::steady_clock::now();
+        if (now - last >= std::chrono::milliseconds(55)) {
+            jstring partial = to_jstring(env, result.substr(0, complete_prefix(result)));
+            if (partial) {
+                env->CallVoidMethod(listener, emit, partial);
+                env->DeleteLocalRef(partial);
+            }
+            if (env->ExceptionCheck()) { status = TranslationResult::backend_error; break; }
+            last = now;
+        }
         batch = llama_batch_get_one(&sampled_token, 1);
     }
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(HY_BENCHMARK)
     const llama_perf_context_data perf = llama_perf_context(handle->context);
     const double prompt_tokens_per_second = perf.t_p_eval_ms > 0.0 ? perf.n_p_eval * 1000.0 / perf.t_p_eval_ms : 0.0;
     const double generated_tokens_per_second = perf.t_eval_ms > 0.0 ? perf.n_eval * 1000.0 / perf.t_eval_ms : 0.0;
@@ -358,12 +400,54 @@ Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeTransl
 
     llama_sampler_free(sampler);
 
-    if (failed) {
-        throw_illegal_state(env, g_last_error);
+    if (status != TranslationResult::success) return status;
+    handle->previous = prompt_tokens;
+    if (result.empty()) {
+        g_last_error = "模型返回空译文，请更换目标语言或缩短文本。";
+        return TranslationResult::input_error;
+    }
+    return TranslationResult::success;
+}
+} // namespace
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeCount(
+    JNIEnv * env, jobject, jlong raw, jstring input
+) {
+    auto * handle = reinterpret_cast<ModelHandle *>(raw);
+    auto text = from_jstring(env, input);
+    return -llama_tokenize(llama_model_get_vocab(handle->model), text.data(), text.size(), nullptr, 0, true, true);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeTranslate(
+    JNIEnv * env, jobject, jlong raw_handle, jstring text_value, jstring source_value, jstring target_value, jint threads, jint profile, jobject listener
+) {
+    g_last_error.clear();
+    const std::string source = from_jstring(env, text_value);
+    const std::string source_language = from_jstring(env, source_value);
+    const std::string target = from_jstring(env, target_value);
+    if (source.empty() || source_language.empty() || target.empty()) {
+        throw_illegal_state(env, "翻译内容或语言为空。");
         return nullptr;
     }
-    if (result.empty()) {
-        throw_illegal_state(env, "模型返回空译文，请更换目标语言或缩短文本。 ");
+    // llama_tokenize adds BOS. Keep the model's user and assistant markers intact.
+    const std::string prompt = "<｜hy_User｜>将以下" + source_language + "文本翻译为 " + target +
+        "，注意只需要输出翻译后的结果，不要额外解释：\n" + source + "<｜hy_Assistant｜>";
+
+    std::lock_guard<std::mutex> lock(g_inference_mutex);
+    auto * handle = reinterpret_cast<ModelHandle *>(raw_handle);
+    if (!handle || !handle->model) {
+        throw_illegal_state(env, "本地模型尚未载入。");
+        return nullptr;
+    }
+    std::string result;
+    handle->threads = std::clamp(static_cast<int32_t>(threads), 1, 4);
+    handle->profile = std::clamp<int>(profile, 0, 2);
+    auto status = translate_prompt(env, listener, handle, prompt, result);
+    if (env->ExceptionCheck() || status == TranslationResult::truncated) return nullptr;
+    if (status != TranslationResult::success) {
+        throw_illegal_state(env, g_last_error);
         return nullptr;
     }
     return to_jstring(env, result);
@@ -378,8 +462,6 @@ Java_com_localtranslate_hymt2_NativeLlamaEngine_00024NativeBindings_nativeReleas
     auto * handle = reinterpret_cast<ModelHandle *>(raw_handle);
     if (handle == nullptr) return;
     std::lock_guard<std::mutex> lock(g_inference_mutex);
-    if (handle->context != nullptr) llama_free(handle->context);
-    if (handle->model != nullptr) llama_model_free(handle->model);
     delete handle;
 }
 

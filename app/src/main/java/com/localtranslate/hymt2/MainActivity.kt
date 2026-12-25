@@ -35,7 +35,24 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) handleIncomingIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        translatorViewModel.resumeEngine()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) translatorViewModel.background()
+        super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && !isFinishing) {
+            translatorViewModel.background(immediate = true)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

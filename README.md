@@ -1,67 +1,78 @@
-# Hy-MT2 安卓离线翻译
+# HY2 翻译 · Android 2Bit CPU 版
 
-Android 原生子项目：Kotlin + Jetpack Compose UI，ViewModel/协程、Room 本机历史、DataStore 设置，C++/JNI 调用 llama.cpp，运行本机 Hy-MT2-1.8B Q4_K_M GGUF。翻译过程不联网，Manifest 不声明 `INTERNET` 或网络状态权限。
+适用于 Android 9 及以上 ARM64 手机。应用使用 Kotlin、Jetpack Compose、Room、DataStore 和 llama.cpp JNI，无联网权限。翻译、语言识别、语音识别均在设备上执行。录音需要麦克风权限，朗读使用系统离线音色。
 
-语音输入使用随 APK 内置的 sherpa-onnx SenseVoice INT8 模型，在设备上识别普通话、英语、日语、韩语和粤语。中英语音自动换向默认开启：识别为中文时译成英语，识别为英语时译成中文；可在页面中关闭，改用手动目标语言。语音转写会先填入原文框供用户检查，不会自动发送录音或保存音频。
+## 安装与使用
 
-译文朗读使用 Android 系统已安装的离线 TTS 音色。应用会跳过要求网络的音色；如果设备没有中文或英文离线语音，需要先到系统语音设置安装对应语音数据。朗读可用于原文和译文。应用新增麦克风运行时权限，但仍不声明网络权限。
+本仓库只提供源码及构建依赖，不含模型、语言统计文件、语音包或安装包。按下方构建步骤准备资源后，安装项目根目录生成的 HY2翻译-时间戳.apk 即可使用文字翻译。首次翻译在后台校验 572.71 MiB 的模型。相同方向、原文、术语及质量设置可以命中缓存。点击「重新翻译」可跳过缓存。关闭「保存与复用历史」会停止查询和新增持久历史，不会删除旧记录。内存缓存最多 100 条短文本，可在设置中释放。
 
-首次使用语音输入会从 APK 解包约 228 MiB 的识别模型，需预留约 800 MiB 空间。语音识别前会释放 Hy-MT2 推理引擎，识别结束后恢复模型，以降低低内存设备上的峰值占用；恢复期间翻译按钮会暂时不可用。录音最长 60 秒，可提前结束或取消。
+语音输入和双人对话为可选功能。将另行准备的 sensevoice-int8.tar.bz2 原样复制到手机，进入设置，在离线语音一栏选择「导入语音包」。建议预留 812 MiB 空间。安装前验证文件大小及 SHA-256。原版已解包的有效模型可沿用。在设置里可以移除或重新导入。普通话、粤语、英语、日语、韩语单次录音上限 60 秒。无需语音包即可使用系统离线朗读。
 
-## 界面与交互
+自动识别在短句和混合语言上可能误判，可以手动选择语言。译文按句子和 token 预算分段，保留换行。取消后可在当前任务继续翻译，编辑原文或切换语言会使续译失效。双语对照支持按段重译。设置中的术语每行写作 原词=译词，最多 100 条，每段最多取 4 条匹配，作为提示词提供给模型。数字、编号、邮箱、网址、术语、译文长度等检查仅供核对，未必能发现所有错误。清空历史也会删除收藏。
 
-- 首页采用文字优先布局：语言方向、原文输入、翻译按钮、译文阅读。模型就绪后只保留顶部简短状态；历史和语音选项放在独立入口。
-- 支持粘贴、清空撤销、录音计时、原文与译文分别朗读、译文选择复制、分享和放大阅读。原文或目标语言变化后，旧译文会提示重新翻译并停用相关操作。
-- 历史页可搜索最近 30 条记录、删除并撤销；清空全部历史需要确认。
-- 跟随系统浅色/深色模式。根布局统一处理状态栏、刘海、导航栏和键盘安全区域，避免重复留白；键盘打开时收起底部导航。
-- `scripts/ui-smoke.init.gradle` 和 `scripts/ui-smoke/` 仅用于模拟器界面检查。该构建排除模型和原生库，输出到 `.ui-smoke-build/`，不可作为翻译应用分发。正常 APK 继续使用 `:app:assembleDebug` 构建。
+## 性能与模型
 
-## 模型打包与首次启动
+| 模式 | 线程上限 | 输入预算 | 输出上限 | 上下文上限 | Batch / UBatch | 后台释放 |
+|---|---:|---:|---:|---:|---:|---:|
+| 自动 | 4 | 按内存与长度选择 | 随档位 | 随档位 | 随档位 | 60 秒 |
+| 节能 | 2 | 180 | 512 | 1024 | 64 / 32 | 30 秒 |
+| 均衡 | 3 | 320 | 1024 | 2048 | 128 / 64 | 60 秒 |
+| 高性能 | 4 | 480 | 1536 | 4096 | 256 / 128 | 180 秒 |
 
-- Gradle 从仓库根目录 `models/Hy-MT2-1.8B-GGUF/` 读取已有 GGUF 和 Apache-2.0 许可证。
-- 构建时把它们装入 APK 的 `assets/hy-mt2-model.zip`，模型采用 ZIP `STORED`，不再做无意义压缩。
-- Android 不会在安装过程中执行应用代码。首次启动时，启动页在应用私有目录中解压模型、校验文件大小和 SHA-256，然后加载本地推理引擎。模型路径为 `files/models/Hy-MT2-1.8B/Hy-MT2-1.8B-Q4_K_M.gguf`。
-- APK 会超过 1 GiB；首次启动还需要足够空间写入一份解压后的模型。模型已安装后，翻译不需要网络。
+每段根据系统温控、省电模式和内存压力限制线程。按需分配上下文，仅在同一个会话中保留完全一致的前缀，解码异常后清除。释放模型也会释放上下文。APK 内的 GGUF 按 64 字节对齐，优先直接 mmap，失败时回退到私有目录并预留模型大小加 64 MiB。模型成功加载后清理原 Q3、Q4 副本。
 
-## 构建准备
+固定 [腾讯 Hy-MT2-1.8B-2Bit](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) 原始文件。SHA-256 为 dcc33bbae9b28d923c8c76a64f6157840841d26f8774f3dfd770d5fabeeb1cd7。许可见 LICENSE-2Bit.txt。Q2_0C 的布局参考 [AngelSlim STQ 实现](https://github.com/ggml-org/llama.cpp/pull/19357)。每块包含 FP16 比例和 512 个两位权重。通过架构与模型名识别旧编号，内部使用独立类型，原始文件不变。提供 NEON、dotprod、i8mm 路径。语音包 SHA-256 为 7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e。语言统计数据来自 langdetect 1.0.9，详见 app/src/main/assets/langdetect 的 ORIGIN.txt、NOTICE 和 LICENSE。
 
-本机需有 Android Studio、JDK 17、Android SDK、NDK 和 CMake。C++ 推理依赖 llama.cpp `v0.2.0`，只用于构建原生库：
+## 构建
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-llama.ps1
-```
+Windows、PowerShell 7、Python 3、JDK 21、Android SDK 36、Build Tools 36.0.0、NDK 27.2.12479018、CMake 3.22.1。设置 JAVA_HOME 和 ANDROID_HOME。首次构建需获取 Gradle 与 Maven 依赖。先运行 scripts/bootstrap-llama.ps1 获取固定版本的 llama.cpp 并应用补丁。仅支持 Android ARM64 构建。
 
-从 Android Studio 打开本仓库根目录并构建 `app`。Windows 路径若包含中文，CMake/Ninja 可能损坏路径；可在项目根目录用 ASCII 盘符映射后构建：
+构建前请分别准备以下本地资源，并遵守对应许可。
 
-```powershell
-subst H: "$((Get-Location).Path)"
-Push-Location H:\
-try {
-    .\gradlew.bat :app:assembleDebug
-} finally {
-    Pop-Location
-    subst H: /D
-}
-```
+1. 将上方链接的原始 Hy-MT2-1.8B-2Bit.gguf 放入项目根目录。构建脚本会校验哈希。
+2. 将 Silero VAD 放入 app/src/main/assets/silero_vad.onnx，SHA-256 为 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6。
+3. 从 langdetect 1.0.9 的 langdetect/profiles 目录复制 ar、cs、de、en、es、fa、fr、hi、id、it、mr、nl、pl、pt、ru、tl、tr、uk、ur、vi 到 app/src/main/assets/langdetect/，保留无扩展名的原始文件名。
+4. 语音识别包按需另行准备，应用运行时导入。打包前请先准备本地 Android 调试签名，按 apksigner 提示输入口令。
 
-APK 输出到 `app/build/outputs/apk/debug/app-debug.apk`。
+~~~powershell
+.\scripts\bootstrap-llama.ps1
+.\scripts\package-cpu.ps1
+~~~
 
-打包模型需要根目录已有以下文件：
+脚本校验模型，编译单个 Release APK，对齐资源并签名，然后在项目根目录生成同时间戳的无模型源码 ZIP。北京时间 yyyyMMddHHmmss，versionCode 使用自 2020 年起的秒数。默认使用本机 .android/debug.keystore 的 androiddebugkey，源码包不包含任何签名私钥。正式发行前应配置自己的长期签名。只有同一证书能够覆盖升级。
 
-```text
-../models/Hy-MT2-1.8B-GGUF/Hy-MT2-1.8B-Q4_K_M.gguf
-../models/Hy-MT2-1.8B-GGUF/LICENSE.txt
-```
+## 真机测试
 
-语音识别模型资源位于 `app/src/main/assets/models/sensevoice/sensevoice-int8.tar.bz2`，来自 sherpa-onnx 官方 SenseVoice INT8 模型包。模型包 SHA-256：`7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e`。APK 内同时包含 sherpa-onnx Android 1.13.4 AAR；分发应用时请保留模型包和依赖各自的上游许可及归属说明。
+scripts/device-test/build.ps1 构建并安装独立测试工具，需要和应用相同的签名。仅在测试机上运行。设备默认方向应为英语到中文。测试暂时关闭历史写入，结束恢复设置。speech 参数会在未安装语音资源时验证导入并移除测试资源，不录音。cycles 测试 ViewModel 后台释放与重新翻译。long 测试 10200 个字符。
 
-翻译模型权重不包含在本仓库中。请在开发电脑上取得模型和许可证，放入上述 `../models/Hy-MT2-1.8B-GGUF/` 目录；最终 Android 应用不申请联网权限。
+~~~powershell
+adb shell am instrument -w -e cycles 1 -e speech 1 -e long 1 com.localtranslate.hymt2.devicetest/.Verify
+~~~
 
-本机模型文件 SHA-256 应为：`dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699`。
+若系统限制测试进程在后台启动界面，可从另一终端执行 adb shell am start -n com.localtranslate.hymt2/.MainActivity。测试工具可用 adb uninstall com.localtranslate.hymt2.devicetest 移除。
 
-## 已知边界
+原生性能测试使用 scripts/prepare-benchmark.ps1 将测试类、CPU 库和 scripts/cases.tsv 推送至 /data/local/tmp/hy2verify。另行将原始 GGUF 上传到此目录并命名为 model.gguf。示例命令依次指定库、文件、句数、线程数、重载次数和档位（0、1、2）。
 
-- 当前只打包 `arm64-v8a`，使用 CPU 推理；GPU/NPU 后端尚未接入。
-- 首次安装后的解压发生在第一次启动，不可能由 Android 安装器直接运行应用代码。
-- 1.8B Q4_K_M 文件约 1.05 GiB；APK 和首次解压需要大量存储空间。低内存设备可能无法稳定载入模型。
-- 如果要发布 APK/AAB，需按模型 Apache-2.0 条款保留许可证，并同时核对 llama.cpp 及其依赖的许可和归属。
+~~~powershell
+adb shell 'cd /data/local/tmp/hy2verify && LD_LIBRARY_PATH=$PWD CLASSPATH=$PWD/classes.dex app_process64 / com.localtranslate.hymt2.NativeLlamaEngine libhymt2_dot.so model.gguf 200 4 0 1'
+~~~
+
+仅在支持 dotprod 的设备上运行上述命令，其他 ARM64 设备请使用 libhymt2_android.so。样本采用 20 组模板各 10 个变量，存在前缀复用。计时不包括界面、语言检测、文件校验和语音。结果不能当作自然语料的翻译准确率。
+
+## 中英流式同传
+
+首页点「同传」。将另行准备的 zipformer-zh-en-int8.zip 原样复制到手机，进入同传页导入。解压前预留 210 MB 空间。导入器对 3 个 ONNX 和词表逐一检查字节数、SHA-256，校验通过才替换旧包。可以从设置中移除。主安装包不携带这套权重。
+
+英语到中文、中文到英语、中英双向采用 [Streaming Zipformer 双语 INT8](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20)，模型仓库版本 98590b7ed6443e77b714204da2757d75e1a642f4，许可 Apache 2.0。双向模式依据每段汉字占比选择方向，混合语句建议固定语言。日语、韩语、粤语到中文需导入原有 sensevoice-int8.tar.bz2，使用 [Silero VAD](https://github.com/snakers4/silero-vad) 切分后整段转写。切换语言请先暂停。Zipformer 资源包 SHA-256 为 0d7e3e1cf86a5dd22a11848c5941c91c46fb3f1f0c34828940e79e14000599b2。
+
+开始后以 16 kHz 单声道连续收音，原文草稿可能变化，确认断句后交给 HY-MT2 2Bit 翻译。Zipformer 按约 1 秒静音或 7 秒语段切分，SenseVoice 停顿阈值约 0.45 秒，未按语义完整断句时请留意上下文。系统支持时开启回声消除与降噪。播报默认关闭，开启时需要系统离线音色，推荐耳机。后台通过前台服务收音，可从通知结束。暂停或结束时处理末尾语句，立即停止会中止剩余翻译。字幕只保留在当前进程，最多 2000 段。导出文本前建议结束并等待译文完成。原始音频不会保存。
+
+真机样例测试使用上述模型仓库 test_wavs 的 0.wav 至 3.wav，写入 .cxx/zipformer 后重新运行 scripts/device-test/build.ps1。用 adb shell am instrument -w -e live 1 com.localtranslate.hymt2.devicetest/.Verify 检查资源包导入、流式识别和翻译。测试会在尚无 Zipformer 的设备上安装该资源包，保留给应用使用。
+
+### 离线朗读设置
+
+打开「设置 → 音色、语速与试听」，按语言选择已安装的离线音色，输入自定义试听文字。音色、语速（0.50～2.00 倍）、音调（0.80～1.20 倍）、相对音量及同传加速开关会按语言自动保存。恢复默认值只影响当前语言。音量受设备媒体音量限制。音色不可用时依次按语言地区、质量、延迟排序尝试同语言离线音色。没有可用音色时可通过「管理系统离线语音」前往系统设置。
+
+中英朗读会处理常见年月日、电话号码和金额格式，混排时优先切换相应语言的音色，沿用主语言的语速、音调和音量。长文本优先按标点切分。文本处理只影响朗读。实际发音与参数支持取决于系统引擎。
+
+同传在每条译文开始前估算其后等待播报的时长。达到 2、4、6、10 秒时，分别按基础语速的 1.1、1.2、1.3、1.4 倍播放，上限 2.00 倍。积压消退后恢复基础语速。队列仍最多等待三条，超出时跳过最旧待播句并保留字幕。

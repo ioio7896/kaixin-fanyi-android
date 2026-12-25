@@ -1,6 +1,7 @@
 # Android and Gradle generated files
 .gradle/
 .gradle-codex/
+.android-codex/
 .kotlin/
 .cxx/
 **/build/
@@ -25,3 +26,49 @@ local.properties
 
 # Fetched build dependency; restore with scripts/bootstrap-llama.ps1
 third_party/llama.cpp/
+third_party/Vulkan-Headers/
+third_party/SPIRV-Headers/
+
+# Local weights, profiles, packages and recordings
+*.gguf
+*.onnx
+*.ort
+*.tflite
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.bz2
+*.tar*
+*.zip
+*.7z
+*.wav
+*.pcm
+*.mp3
+*.m4a
+*.db*
+*.sqlite*
+*.log
+*.csv
+*.jks
+*.der
+*.p8
+*.p12
+*.crt
+*.mobileprovision
+*.properties.local
+keystore.properties
+key.properties
+secrets.properties
+google-services.json
+.idea/
+*.iml
+.android/
+app/src/main/assets/models/
+app/src/main/assets/langdetect/*
+!app/src/main/assets/langdetect/ORIGIN.txt
+!app/src/main/assets/langdetect/LICENSE
+!app/src/main/assets/langdetect/NOTICE
+/*.md
+!/README.md
+!/LICENSE.md

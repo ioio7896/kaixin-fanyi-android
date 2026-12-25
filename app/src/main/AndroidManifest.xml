@@ -1,6 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Intentionally no INTERNET or network-state permission. Translation is on-device. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <queries>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
@@ -13,6 +16,10 @@
         android:label="HY2翻译"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".InterpretationActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" android:launchMode="singleTop" />
+        <service android:name=".InterpretationService" android:exported="false"
+            android:foregroundServiceType="microphone" android:stopWithTask="true" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"

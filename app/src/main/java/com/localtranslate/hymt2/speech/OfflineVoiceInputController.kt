@@ -8,6 +8,8 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
@@ -31,6 +33,12 @@ internal class OfflineVoiceInputController(
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "hy-sensevoice-asr").apply { isDaemon = true }
     }
+    private val warmupExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "hy-sensevoice-warmup").apply { isDaemon = true }
+    }
+    private val recognizerLock = Any()
+    private var cachedRecognizer: OfflineRecognizer? = null
+    @Volatile private var keepRecognizerLoaded = false
     private val audioLock = Any()
     private val chunks = ArrayList<ShortArray>()
     @Volatile private var recording = false
@@ -48,8 +56,12 @@ internal class OfflineVoiceInputController(
 
     fun isRecording(): Boolean = recording
 
+    /**
+     * Starts recording. With [keepRecognizer] (enough free memory), the SenseVoice recognizer is
+     * built while the user speaks and kept for later recordings instead of being recreated each time.
+     */
     @Throws(Exception::class)
-    fun startRecording(listener: Listener, releaseTranslationModel: () -> Unit) {
+    fun startRecording(listener: Listener, keepRecognizer: Boolean, releaseTranslationModel: () -> Unit) {
         check(!closed) { "语音输入已关闭。" }
         check(!recording && !recognizing) { "语音输入正在进行。" }
         if (appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -83,8 +95,10 @@ internal class OfflineVoiceInputController(
                 recorder = candidate
                 recording = true
             }
+            keepRecognizerLoaded = keepRecognizer
             candidate.startRecording()
             executor.execute { captureLoop(candidate) }
+            if (keepRecognizer) prewarmRecognizer()
             main.removeCallbacks(durationLimit)
             main.postDelayed(durationLimit, MAX_RECORDING_MS)
         } catch (error: Exception) {
@@ -181,6 +195,57 @@ internal class OfflineVoiceInputController(
         }
     }
 
+    /** Returns the shared recognizer, creating it on first use. Safe to call from any thread. */
+    private fun obtainRecognizer(): OfflineRecognizer = synchronized(recognizerLock) {
+        cachedRecognizer?.let { return it }
+        models.verifyInstalledModel()
+        val startedAt = SystemClock.elapsedRealtime()
+        val senseVoice = OfflineSenseVoiceModelConfig().apply {
+            model = models.modelFile.absolutePath
+            language = "auto"
+            useInverseTextNormalization = true
+        }
+        val modelConfig = OfflineModelConfig().apply {
+            this.senseVoice = senseVoice
+            tokens = models.tokensFile.absolutePath
+            numThreads = CpuPolicy(appContext).threads()
+            provider = "cpu"
+        }
+        val config = OfflineRecognizerConfig().apply {
+            this.modelConfig = modelConfig
+            decodingMethod = "greedy_search"
+        }
+        OfflineRecognizer(null, config).also {
+            cachedRecognizer = it
+            Log.i("HyMT2Perf", "recognizer_create_ms=${SystemClock.elapsedRealtime() - startedAt}")
+        }
+    }
+
+    fun releaseForImport() = releaseRecognizer()
+
+    fun releaseIdle() {
+        if (!closed && !recognizing && !recording) {
+            warmupExecutor.execute { if (!recording && !recognizing) releaseRecognizer() }
+        }
+    }
+
+    private fun releaseRecognizer() {
+        synchronized(recognizerLock) {
+            val recognizer = cachedRecognizer ?: return
+            cachedRecognizer = null
+            runCatching { recognizer.release() }
+        }
+    }
+
+    /** Builds the recognizer while the user is still speaking, so recognition can start at once. */
+    private fun prewarmRecognizer() {
+        warmupExecutor.execute {
+            if (closed) return@execute
+            runCatching { obtainRecognizer() }
+                .onFailure { Log.w("HyMT2Perf", "recognizer_prewarm_failed", it) }
+        }
+    }
+
     private fun recognize(listener: Listener) {
         val samples: FloatArray = synchronized(audioLock) {
             if (sampleCount < SAMPLE_RATE / 3) {
@@ -194,42 +259,41 @@ internal class OfflineVoiceInputController(
                 }
             }
         }
+        val keepLoaded = keepRecognizerLoaded
         if (samples.isEmpty()) {
+            if (!keepLoaded) releaseRecognizer()
             finish(listener, null, "录音太短，请再说一次。")
             return
         }
 
         var stream: OfflineStream? = null
-        var recognizer: OfflineRecognizer? = null
         var result: RecognizedSpeech? = null
         var errorMessage: String? = null
+        var recognizerFailed = false
+        val startedAt = SystemClock.elapsedRealtime()
+        var preparationMs = 0L
+        var initializationMs = 0L
+        var decodeMs = 0L
+        var reused = false
         try {
             synchronized(audioLock) {
                 chunks.clear()
                 sampleCount = 0
             }
             beforeRecognition?.invoke()
-            models.verifyInstalledModel()
-            val senseVoice = OfflineSenseVoiceModelConfig().apply {
-                model = models.modelFile.absolutePath
-                language = "auto"
-                useInverseTextNormalization = true
+            preparationMs = SystemClock.elapsedRealtime() - startedAt
+            // Hold the lock for the whole decode so close() cannot free the recognizer mid-use.
+            val decoded = synchronized(recognizerLock) {
+                reused = cachedRecognizer != null
+                val recognizer = obtainRecognizer()
+                initializationMs = SystemClock.elapsedRealtime() - startedAt - preparationMs
+                recognizerFailed = true
+                val activeStream = recognizer.createStream().also { stream = it }
+                activeStream.acceptWaveform(samples, SAMPLE_RATE)
+                recognizer.decode(activeStream)
+                decodeMs = SystemClock.elapsedRealtime() - startedAt - preparationMs - initializationMs
+                recognizer.getResult(activeStream).also { recognizerFailed = false }
             }
-            val modelConfig = OfflineModelConfig().apply {
-                this.senseVoice = senseVoice
-                tokens = models.tokensFile.absolutePath
-                numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-                provider = "cpu"
-            }
-            val config = OfflineRecognizerConfig().apply {
-                this.modelConfig = modelConfig
-                decodingMethod = "greedy_search"
-            }
-            recognizer = OfflineRecognizer(null, config)
-            stream = recognizer.createStream()
-            stream.acceptWaveform(samples, SAMPLE_RATE)
-            recognizer.decode(stream)
-            val decoded = recognizer.getResult(stream)
             val text = decoded.text?.trim().orEmpty()
             if (text.isBlank()) {
                 errorMessage = "没有识别到清晰语音，请靠近麦克风再试。"
@@ -239,8 +303,10 @@ internal class OfflineVoiceInputController(
         } catch (error: Throwable) {
             errorMessage = "离线语音识别失败：${error.message ?: error.javaClass.simpleName}"
         } finally {
+            Log.i("HyMT2Perf", "voice_prepare_ms=$preparationMs recognizer_init_ms=$initializationMs reused=$reused keep=$keepLoaded decode_ms=$decodeMs total_ms=${SystemClock.elapsedRealtime() - startedAt}")
             runCatching { stream?.release() }
-            runCatching { recognizer?.release() }
+            // Low-memory phones must free the recognizer before the translation model returns.
+            if (!keepLoaded || recognizerFailed || closed) releaseRecognizer()
             finish(listener, result, errorMessage)
         }
     }
@@ -264,6 +330,9 @@ internal class OfflineVoiceInputController(
         cancelRecording()
         main.removeCallbacks(durationLimit)
         executor.shutdownNow()
+        // Release after any in-flight warmup finishes; the lock waits for an active recognition.
+        warmupExecutor.execute { releaseRecognizer() }
+        warmupExecutor.shutdown()
     }
 
     private companion object {

@@ -1,5 +1,7 @@
-import org.gradle.api.tasks.bundling.Zip
-import org.gradle.api.tasks.bundling.ZipEntryCompression
+import java.security.MessageDigest
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 plugins {
     id("com.android.application")
@@ -8,32 +10,43 @@ plugins {
     id("org.jetbrains.kotlin.kapt")
 }
 
-val workspaceRoot = rootProject.projectDir.parentFile
-val modelDir = workspaceRoot.resolve("models/Hy-MT2-1.8B-GGUF")
-val modelFile = modelDir.resolve("Hy-MT2-1.8B-Q4_K_M.gguf")
-val modelLicense = modelDir.resolve("LICENSE.txt")
-val bundledModelAssets = layout.buildDirectory.dir("generated/model-assets")
+val modelFile = rootProject.file("Hy-MT2-1.8B-2Bit.gguf")
+val modelLicense = rootProject.file("LICENSE-2Bit.txt")
+val modelDir = layout.buildDirectory.dir("generated/hymtAssets")
+val buildInstant = providers.gradleProperty("buildEpoch").orNull?.let { Instant.ofEpochSecond(it.toLong()) } ?: Instant.now()
+val buildTimestamp = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+    .withZone(ZoneId.of("Asia/Shanghai"))
+    .format(buildInstant)
 
-val packageBundledModel by tasks.registering(Zip::class) {
+val validateBundledModel by tasks.registering {
     group = "distribution"
-    description = "Packages the local Hy-MT2 GGUF and its license into the APK assets."
-    from(modelFile) {
-        into("models")
-    }
-    from(modelLicense) {
-        into("models")
-    }
-    archiveFileName.set("hy-mt2-model.zip")
-    destinationDirectory.set(bundledModelAssets)
-    entryCompression = ZipEntryCompression.STORED
-    doFirst {
-        check(modelFile.isFile) {
-            "Missing bundled model: ${modelFile.absolutePath}. Place the official Q4_K_M GGUF there before building."
+    inputs.files(modelFile, modelLicense)
+    val marker = layout.buildDirectory.file("checks/model.sha256")
+    outputs.file(marker)
+    doLast {
+        check(modelFile.length() == 600_534_880L && modelLicense.length() > 0) { "Missing 2Bit model or license." }
+        val digest = MessageDigest.getInstance("SHA-256")
+        modelFile.inputStream().buffered().use { input ->
+            val block = ByteArray(1024 * 1024)
+            while (true) {
+                val n = input.read(block)
+                if (n < 0) break
+                digest.update(block, 0, n)
+            }
         }
-        check(modelLicense.isFile) {
-            "Missing model license: ${modelLicense.absolutePath}. Keep the upstream license beside the model."
+        val value = digest.digest().joinToString("") { "%02x".format(it) }
+        check(value == "dcc33bbae9b28d923c8c76a64f6157840841d26f8774f3dfd770d5fabeeb1cd7") {
+            "Unexpected 2Bit model. This engine requires the original Q2_0C file."
         }
+        marker.get().asFile.apply { parentFile.mkdirs(); writeText(value) }
     }
+}
+
+val stageModel by tasks.registering(Sync::class) {
+    dependsOn(validateBundledModel)
+    from(modelFile)
+    from(modelLicense) { rename { "LICENSE.txt" } }
+    into(modelDir)
 }
 
 android {
@@ -44,8 +57,9 @@ android {
         applicationId = "com.localtranslate.hymt2"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = (buildInstant.epochSecond - 1_577_836_800L).toInt()
+        versionName = buildTimestamp
+
         ndkVersion = "27.2.12479018"
 
         ndk {
@@ -69,8 +83,16 @@ android {
         }
     }
 
+    // Opt-in for a locally installable optimized package using the existing development certificate.
+    buildTypes.getByName("release") {
+        if (providers.gradleProperty("localSigning").orNull == "true") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     compileOptions {
@@ -85,13 +107,12 @@ android {
         }
     }
 
-    // Keep the inner model bundle as-is in the APK. It is already a STORED zip;
-    // APK compression would waste build time and slow the first-run extraction.
+    // The GGUF is stored directly in the APK so first use needs only one streamed copy.
     androidResources {
-        noCompress += listOf("zip", "bz2")
+        noCompress += listOf("gguf", "bz2")
     }
 
-    sourceSets.getByName("main").assets.srcDir(bundledModelAssets)
+    sourceSets.getByName("main").assets.srcDir(modelDir)
 }
 
 kotlin {
@@ -101,7 +122,7 @@ kotlin {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(packageBundledModel)
+    dependsOn(stageModel)
 }
 
 dependencies {

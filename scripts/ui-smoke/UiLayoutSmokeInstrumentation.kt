@@ -30,13 +30,10 @@ class UiLayoutSmokeInstrumentation : Instrumentation() {
             val flowField = TranslationViewModel::class.java.getDeclaredField("_state").apply { isAccessible = true }
             @Suppress("UNCHECKED_CAST")
             val flow = flowField.get(vm) as MutableStateFlow<TranslatorUiState>
-            // Missing bundled assets fail quickly in this dedicated UI build.
-            val timeout = System.currentTimeMillis() + 10_000
-            while (flow.value.error == null && System.currentTimeMillis() < timeout) Thread.sleep(100)
-            check(flow.value.error != null) { "UI-only model initialization did not finish" }
+            // The engine is now lazy. No inference takes place in this UI-only test.
             val ready = TranslatorUiState(
                 modelReady = true, modelStatus = "本地模型已就绪", installProgress = 1f,
-                sourceText = "请问最近的地铁站在哪里？", targetLanguage = "英语",
+                sourceText = "请问最近的地铁站在哪里？", sourceLanguage = "中文", targetLanguage = "英语",
             )
             fun apply(value: TranslatorUiState) {
                 runOnMainSync { flow.value = value }
@@ -94,11 +91,13 @@ class UiLayoutSmokeInstrumentation : Instrumentation() {
             Thread.sleep(500)
             val translated = ready.copy(
                 translation = "Where is the nearest subway station?",
-                translatedSourceText = ready.sourceText, translatedTargetLanguage = ready.targetLanguage,
-                recentTranslations = listOf(TranslationRecord(id = 1, sourceText = ready.sourceText, targetLanguage = ready.targetLanguage, translatedText = "Where is the nearest subway station?")),
+                translatedSourceText = ready.sourceText, translatedSourceLanguage = ready.sourceLanguage,
+                translatedTargetLanguage = ready.targetLanguage,
+                recentTranslations = listOf(TranslationRecord(id = 1, sourceText = ready.sourceText, sourceLanguage = ready.sourceLanguage, targetLanguage = ready.targetLanguage, translatedText = "Where is the nearest subway station?")),
             )
             check(translated.translationCurrent)
             check(!translated.copy(sourceText = "新的问题").translationCurrent) { "Edited source must invalidate result" }
+            check(!translated.copy(sourceLanguage = "英语").translationCurrent) { "Changed source language must invalidate result" }
             check(!translated.copy(targetLanguage = "日语").translationCurrent) { "Changed target must invalidate result" }
             apply(translated)
             validateHeader()
@@ -108,7 +107,7 @@ class UiLayoutSmokeInstrumentation : Instrumentation() {
             automation.waitForIdle(100, 5000)
             automation.clearCache()
             check(flow.value.sourceText.isBlank()) { "Clear action did not update input" }
-            check(findText(activeRoot(), "原文或目标语言已修改，请重新翻译。") != null) { "Stale-result warning is missing" }
+            check(findText(activeRoot(), "原文或语言已修改，请重新翻译。") != null) { "Stale-result warning is missing" }
             val clipboard = targetContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             fun clipboardText(): String? = clipboard.primaryClip?.let { if (it.itemCount > 0) it.getItemAt(0).text?.toString() else null }
             val beforeCopy = clipboardText()

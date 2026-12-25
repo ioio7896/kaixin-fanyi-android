@@ -1,0 +1,1 @@
+Selected language profiles from langdetect 1.0.9, https://pypi.org/project/langdetect/1.0.9/. See LICENSE and NOTICE.
