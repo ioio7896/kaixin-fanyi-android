@@ -46,6 +46,7 @@ val stageModel by tasks.registering(Sync::class) {
     dependsOn(validateBundledModel)
     from(modelFile)
     from(modelLicense) { rename { "LICENSE.txt" } }
+    from(rootProject.file("LICENSE")) { rename { "GPL-3.0-only.txt" } }
     into(modelDir)
 }
 

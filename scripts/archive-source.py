@@ -30,7 +30,7 @@ if __name__ == "__main__":
     stamp = datetime.fromtimestamp(parser.parse_args().epoch, timezone(timedelta(hours=8)))
     output = ROOT / f"HY2翻译-源码-{stamp:%Y%m%d%H%M%S}.zip"
     with ZipFile(output, "x", ZIP_DEFLATED, allowZip64=True, compresslevel=4) as archive:
-        for name in ("README.md", "README_EN.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", ".gitignore", ".gitattributes", "gradlew", "gradlew.bat",
+        for name in ("LICENSE", "README.md", "README_EN.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", ".gitignore", ".gitattributes", "gradlew", "gradlew.bat",
                      "gradle.properties", "build.gradle.kts", "settings.gradle.kts", "app/build.gradle.kts"):
             archive.write(ROOT / name, name)
         for directory in ("app/src", "app/libs", "gradle", "scripts", "docs", ".github"):

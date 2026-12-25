@@ -101,6 +101,7 @@ internal fun OfflineTranslatorScreen(vm: TranslationViewModel, onReplaceProcesse
     var handledRequest by rememberSaveable { mutableIntStateOf(0) }
     var page by rememberSaveable { mutableIntStateOf(0) }
     var showSpeech by rememberSaveable { mutableStateOf(false) }
+    var showLicenses by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showClearHistory by rememberSaveable { mutableStateOf(false) }
     var showExpandedTranslation by rememberSaveable { mutableStateOf(false) }
@@ -146,6 +147,7 @@ internal fun OfflineTranslatorScreen(vm: TranslationViewModel, onReplaceProcesse
             page = 0
             showSettings = false
             showSpeech = false
+            showLicenses = false
             showExpandedTranslation = false
             showClearHistory = false
             dismissKeyboard()
@@ -438,7 +440,8 @@ internal fun OfflineTranslatorScreen(vm: TranslationViewModel, onReplaceProcesse
         }
     }
     if (showSpeech) SpeechDialog(state.targetLanguage) { showSpeech = false }
-    if (showSettings && !showSpeech) {
+    if (showSettings && showLicenses) LicenseDialog { showLicenses = false }
+    if (showSettings && !showSpeech && !showLicenses) {
         AlertDialog(
             onDismissRequest = { showSettings = false }, title = { Text("设置") },
             text = {
@@ -494,6 +497,7 @@ internal fun OfflineTranslatorScreen(vm: TranslationViewModel, onReplaceProcesse
                     }
                     Text("翻译与语音识别在本机完成，历史记录仅保存在此设备。", style = MaterialTheme.typography.bodySmall)
                     val version = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+                    TextButton(onClick = { showLicenses = true }) { Text("开源许可与源码") }
                     Text("版本 $version", style = MaterialTheme.typography.labelSmall)
                 }
             },

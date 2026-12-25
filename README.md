@@ -8,6 +8,8 @@
 
 ![Android 9+](https://img.shields.io/badge/Android-9%2B-26734D) ![ARM64](https://img.shields.io/badge/CPU-ARM64-34465D) ![Kotlin](https://img.shields.io/badge/Kotlin-Compose-6556B3) ![Hy-MT2](https://img.shields.io/badge/Hy--MT2-1.8B%202Bit-006D77)
 
+[![GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-245480)](LICENSE)
+
 简体中文 · [English](README_EN.md)
 
 [安装与使用](docs/INSTALL.md) · [模型下载](docs/MODELS.md) · [从源码构建](docs/BUILD.md) · [常见问题](docs/FAQ.md) · [更新日志](CHANGELOG.md)
@@ -59,4 +61,8 @@ flowchart LR
 - [编译与签名](docs/BUILD.md) · [实测与复测](docs/BENCHMARK.md) · [贡献指南](CONTRIBUTING.md)
 - [提交问题](https://github.com/ioio7896/kaixin-fanyi-android/issues) · [安全问题](SECURITY.md) · [第三方组件与许可](docs/THIRD_PARTY.md)
 
-仓库尚未为应用自有源码指定统一许可证。[腾讯模型许可](LICENSE-2Bit.txt)适用于对应模型。
+## 许可证
+
+本项目的自有代码、文档和自制资源采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`），仅适用第 3 版。允许商用、修改和再分发。分发受许可约束的程序时，请保留适用声明、附上许可证，并按 GPL 第 3 版的要求提供对应源码。本程序不提供担保。
+
+模型及第三方内容适用各自的许可，详见[第三方说明](docs/THIRD_PARTY.md)和[腾讯模型许可](LICENSE-2Bit.txt)。

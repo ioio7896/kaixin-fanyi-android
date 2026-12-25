@@ -27,4 +27,8 @@ Recording can continue in the background during live interpretation. Pause or en
 
 [Privacy](docs/PRIVACY.md) · [FAQ](docs/FAQ.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-party notices](docs/THIRD_PARTY.md)
 
-The project has no overall application source license yet. The [model license](LICENSE-2Bit.txt) covers the corresponding Tencent model.
+## License
+
+The project's original code, documentation and original assets are distributed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). You may use the software commercially, modify it and redistribute it. When distributing covered binaries, retain applicable notices, include the license and provide Corresponding Source as required by GPLv3. This program comes without warranty.
+
+Models and third-party material remain subject to their own terms. See the [third-party notices](docs/THIRD_PARTY.md) and [Tencent model license](LICENSE-2Bit.txt).
