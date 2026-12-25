@@ -72,3 +72,8 @@ app/src/main/assets/langdetect/*
 /*.md
 !/README.md
 !/LICENSE.md
+
+!/README_EN.md
+!/CHANGELOG.md
+!/SECURITY.md
+!/CONTRIBUTING.md

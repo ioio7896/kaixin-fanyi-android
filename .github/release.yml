@@ -1,0 +1,16 @@
+changelog:
+  categories:
+    - title: 翻译与语音
+      labels:
+        - translation
+        - speech
+    - title: 修复
+      labels:
+        - bug
+    - title: 文档与构建
+      labels:
+        - documentation
+        - build
+    - title: 其他更新
+      labels:
+        - "*"

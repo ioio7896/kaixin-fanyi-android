@@ -1,0 +1,27 @@
+name: Android build check
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select JDK 21 and install Android tools
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Prepare the pinned CPU engine
+        shell: pwsh
+        run: ./scripts/bootstrap-llama.ps1
+      - name: Verify build resources
+        run: python3 scripts/prepare-resources.py build
+      - name: Compile the release without signing or publishing
+        run: ./gradlew :app:assembleRelease --no-daemon --max-workers=3
